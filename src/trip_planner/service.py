@@ -10,9 +10,7 @@ from .geocode import GeocodeError, GeocodeResult, assert_destination_is_route_ce
 from .maps_tools import (
     _strip_interest_blocks,
     apply_web_source_selection,
-    build_route_structure,
     ensure_single_interest_block,
-    strip_contradictory_route_claims,
     strip_unselected_web_urls,
 )
 from .plan_view import PlanView, build_plan_view, format_plan_text
@@ -87,15 +85,8 @@ def _attach_saved_blocks(
         outputs[1].raw = itinerary
     catalog = web_state.get("place_catalog")
     catalog_list = catalog if isinstance(catalog, list) else None
-    report = build_route_structure(itinerary or "", trip.days, catalog_list)
     review_raw = outputs[2].raw if len(outputs) > 2 and outputs[2].raw else ""
-    cleaned = strip_unselected_web_urls(
-        strip_contradictory_route_claims(
-            _strip_interest_blocks(review_raw),
-            report,
-        ),
-        web_state,
-    )
+    cleaned = strip_unselected_web_urls(_strip_interest_blocks(review_raw), web_state)
     if len(outputs) > 2:
         outputs[2].raw = cleaned
     view = build_plan_view(

@@ -15,6 +15,7 @@ from .maps_tools import (
     _fold_match_text,
     _ids_in_text,
     _present_days,
+    build_route_structure,
 )
 from .trip import (
     EXPENSE_CATEGORIES,
@@ -36,29 +37,12 @@ INTERCITY_TITLE = "Переезд между городами"
 BUDGET_TITLE = "Бюджет и что осталось проверить"
 NO_REMARKS = "Замечаний с конкретным противоречием нет."
 
-_REMARK_SKIP = re.compile(
-    r"проверк[аи] структуры|правило сопоставления|id есть в списке|"
-    r"osm id неизвестен|в маршруте \d+ раз|пустых дней нет|"
-    r"мест[ао] есть \(|день \d+:|"
-    r"для этого дня подходящих точек не найдено|"
-    r"бюджет|цен[аыуеой]|стоимост|расписан|наличи[еяю]|"
-    r"веб-поиск не нашёл",
-    flags=re.IGNORECASE,
+_SUCCESS = re.compile(
+    r"(?i)(?:ошибок нет|замечаний нет|нарушений нет|без нарушений|"
+    r"пустых дней нет|повторов нет|все дни заполнены|всё верно|все верно)[.!]?"
 )
 _ROUTE_NOTICE = re.compile(
-    r"(?i)^(?:#+\s*)?(?:\*\*)?\s*(?:переезд между городами|междугородн\w* (?:участок|переезд|дорог\w*))"
-)
-_ESTIMATE_REMARK = re.compile(r"(?i)osrm|расчётн|расчетн|оценк|сверить по карте")
-_REAL_PROBLEM = re.compile(
-    r"(?i)не помечен|без пометки|нет пометки|назван\w*\s+(?:временем|подтвержд)|"
-    r"подтвержд\w*\s+(?:время|маршрут)|километр\w*\s+назван|нет строки|"
-    r"нет в (?:списке|шагах)|не из шагов|вне шагов|противореч|неподтвержд"
-)
-_PRAISE = re.compile(
-    r"(?i)корректн|верно|правильн|соответству|в порядке|соблюден|"
-    r"ошибок нет|замечаний нет|нарушений нет|без нарушений|"
-    r"указан\w* как|помечен\w* как|обозначен\w* как|допустим|"
-    r"дн\w*\s+заполнен|заполнен\w*\s+дн|все дни|день заполнен"
+    r"(?i)^(?:переезд между городами|междугородн\w* (?:участок|переезд|дорог\w*))\b"
 )
 _INTERCITY_HINTS = (
     (
@@ -292,15 +276,22 @@ def user_intercity(text: str) -> str:
 
 def _strip_intercity_echo(itinerary: str, intercity: str) -> str:
     """В днях не остаётся копия переезда: его строки показываются один раз отдельно."""
-    echo = {line.strip() for line in intercity.splitlines() if line.strip()}
+    def plain(line: str) -> str:
+        return line.strip().lstrip("#>*- ").strip("*_ ")
+
+    # Только непрерывная копия переезда под его заголовком.
+    # Совпадающие минуты у дневной точки должны сохраниться.
+    echo = {plain(line) for line in intercity.splitlines() if line.strip()}
     kept: list[str] = []
+    in_transfer = False
     for line in itinerary.splitlines():
-        stripped = line.strip()
-        bare = stripped.lstrip("-* ").strip()
-        if stripped and (stripped in echo or bare in echo):
+        value = plain(line)
+        if _ROUTE_NOTICE.match(value) and not _ids_in_text(line):
+            in_transfer = True
             continue
-        if stripped and _ROUTE_NOTICE.match(stripped):
+        if in_transfer and value in echo and not _ids_in_text(line):
             continue
+        in_transfer = False
         kept.append(line)
     return "\n".join(kept)
 
@@ -311,19 +302,15 @@ def useful_remarks(review: str) -> tuple[str, ...]:
     kept: list[str] = []
     for line in review.splitlines():
         stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped:
             continue
         text = re.sub(r"^(?:[-*•]\s+|\d+[.)]\s+)", "", stripped).strip()
-        text = text.strip("*_ ").strip()
+        text = text.strip("#*_ ").strip()
         if not text or text.endswith(":"):
             continue
         if text in (ROUTE_CHECK_TITLE, INTEREST_MATCH_TITLE, INTERCITY_TITLE, BUDGET_TITLE):
             continue
-        if _REMARK_SKIP.search(text):
-            continue
-        if _PRAISE.search(text) and not _REAL_PROBLEM.search(text):
-            continue
-        if _ESTIMATE_REMARK.search(text) and not _REAL_PROBLEM.search(text):
+        if _SUCCESS.fullmatch(text) or text == NO_REMARKS:
             continue
         key = _fold_match_text(text)
         if key in seen:
@@ -349,13 +336,18 @@ def build_plan_view(
         _strip_intercity_echo(itinerary, intercity),
         list(catalog or []),
     )
+    report = build_route_structure(days, trip.days, catalog)
+    warnings = list(report.warnings)
+    if not review.strip():
+        warnings.append("Ответ проверяющего не получен. Проверка неполная.")
+    warnings.extend(useful_remarks(review))
     return PlanView(
         interests=_interests(state, by_id),
-        route_places=_route_places(itinerary, by_id),
+        route_places=_route_places(days, by_id),
         all_places=all_places,
         itinerary=days,
         intercity=intercity or "Переезд между городами не посчитан.",
-        remarks=useful_remarks(review),
+        remarks=tuple(dict.fromkeys(warnings)),
         budget=_budget_section(trip),
     )
 

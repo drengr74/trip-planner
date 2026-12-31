@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 
 from crewai.tools import BaseTool, tool
@@ -482,29 +483,22 @@ _TRANSFER_LINE = re.compile(
 )
 _OSM_ID_RE = re.compile(r"\b(node|way|relation)/(\d+)\b", flags=re.IGNORECASE)
 _DAY_HEADING_RE = re.compile(
-    r"(?im)^[ \t]*(?:[#>*\-]+\s*)?(?:\*\*|__)?\s*день\s+(\d+)\b[^\n]*$"
+    r"(?im)^[ \t]*(?:[#>*\-]+[ \t]*)?(?:\*\*|__)?[ \t]*день[ \t]+(\d+)\b[^\n]*$"
 )
-_EMPTY_DAY_CLAIM = re.compile(
-    r"(?i)пуст\w*\s+д|дн\w*\s+пуст|план\s+содержит\s+пуст"
-)
-_MISSING_ID_CLAIM = re.compile(
-    r"(?i)(нет|без|отсутств\w*|не\s+имеет|не\s+указан\w*)"
-    r".{0,48}(?:osm\s*)?id|нет\s+идентификатор"
-)
-_REPEAT_CLAIM = re.compile(r"(?i)повтор")
-_NOT_REPEAT = re.compile(r"(?i)не\s+повтор|нет\s+повтор|без\s+повтор")
 
 
 @dataclass(frozen=True)
 class RouteStructure:
-    """Факты, которые считаются по тексту маршрута и списку мест, не моделью."""
+    """Только замечания по тому маршруту, который видит пользователь."""
 
-    text: str
-    days_resolved: bool
-    empty_days: tuple[int, ...]
+    warnings: tuple[str, ...]
     repeated_ids: tuple[str, ...]
-    once_names: tuple[str, ...]
-    catalog_names: tuple[str, ...]
+    empty_days: tuple[int, ...]
+    days_resolved: bool
+
+    @property
+    def text(self) -> str:
+        return "\n".join((ROUTE_CHECK_TITLE, *self.warnings))
 
 
 def _catalog_entry(place: Place) -> dict[str, object]:
@@ -541,7 +535,7 @@ def _day_sections(itinerary: str) -> dict[int, str] | None:
     for index, match in enumerate(matches):
         end = matches[index + 1].start() if index + 1 < len(matches) else len(itinerary)
         number = int(match.group(1))
-        chunk = itinerary[match.end() : end]
+        chunk = itinerary[match.end(1) : end]
         sections[number] = sections.get(number, "") + "\n" + chunk
     return sections
 
@@ -553,7 +547,10 @@ def _names_in_text(catalog: list[dict[str, object]], text: str) -> list[dict[str
         names = entry.get("names")
         if not isinstance(names, list):
             continue
-        if any(isinstance(name, str) and name in folded for name in names):
+        if any(
+            isinstance(name, str) and re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", folded)
+            for name in names
+        ):
             found.append(entry)
     return found
 
@@ -587,154 +584,53 @@ def build_route_structure(
     days: int,
     catalog: list[dict[str, object]] | None,
 ) -> RouteStructure:
-    """Считает OSM ID, повторы и пустые дни только по тексту маршрута и списку мест."""
+    """Сверяет дни и типизированные OSM ID с каталогом текущей поездки."""
     places = list(catalog or [])
-    by_id = {_catalog_key(entry): entry for entry in places}
-    lines = [ROUTE_CHECK_TITLE]
-    if not itinerary.strip():
-        lines.append("Текст маршрута неизвестен. Пустые дни и повторы не установлены.")
-        return RouteStructure(
-            "\n".join(lines),
-            False,
-            (),
-            (),
-            (),
-            tuple(str(entry["name"]) for entry in places),
-        )
-    sections = _day_sections(itinerary)
+    known = {_catalog_key(entry) for entry in places}
+    warnings: list[str] = []
     empty: list[int] = []
-    if sections is None:
-        lines.append("Разбиение маршрута по дням неизвестно. Пустые дни не установлены.")
-        day_text = ""
-        days_resolved = False
+    sections = _day_sections(itinerary)
+    resolved = sections is not None
+    if not sections:
+        warnings.append("Не удалось проверить разбиение маршрута по дням.")
     else:
-        days_resolved = True
-        day_text = "\n".join(sections.values())
-        for number in range(1, max(days, 0) + 1):
-            section = sections.get(number)
-            if section is None:
-                lines.append(
-                    f"День {number}: раздел в маршруте не найден. "
-                    "Пуст ли день, неизвестно."
-                )
-                continue
-            ids = _ids_in_text(section)
-            named = _names_in_text(places, section)
-            if not ids and not named:
-                empty.append(number)
-                lines.append(
-                    f"День {number}: пустой день. Можно сократить поездку "
-                    "или отдельно найти дополнительные места."
-                )
-                continue
-            shown = ", ".join(dict.fromkeys(ids)) if ids else "имена есть, OSM ID в разделе нет"
-            lines.append(f"День {number}: места есть ({shown}).")
-        if not empty and all(number in sections for number in range(1, days + 1)):
-            lines.append("Пустых дней нет.")
-    id_source = day_text if sections is not None else itinerary
-    id_list = _ids_in_text(id_source)
-    counts: dict[str, int] = {}
-    for osm_id in id_list:
-        counts[osm_id] = counts.get(osm_id, 0) + 1
-    repeated: list[str] = []
-    once_names: list[str] = []
+        for number in range(1, days + 1):
+            if number not in sections:
+                warnings.append(f"День {number} пропущен в маршруте.")
+                resolved = False
+        headings = Counter(int(m.group(1)) for m in _DAY_HEADING_RE.finditer(itinerary))
+        for number in sections:
+            if number < 1 or number > days:
+                warnings.append(f"День {number} вне указанной длительности поездки.")
+            if headings[number] > 1:
+                warnings.append(f"День {number} указан несколько раз.")
+
+    if catalog is None:
+        warnings.append("Каталог OSM не получен. Проверить точки маршрута не удалось.")
+    for number, section in (sections or {}).items():
+        ids = set(_ids_in_text(section))
+        if not ids.intersection(known):
+            empty.append(number)
+            warnings.append(f"День {number} не содержит подтверждённых точек с OSM ID.")
+        # Разные объекты могут называться одинаково или иметь общую часть имени.
+        without_ids = "\n".join(line for line in section.splitlines() if not _OSM_ID_RE.search(line))
+        identified = {entry["name"] for entry in places if _catalog_key(entry) in ids}
+        for entry in _names_in_text(places, without_ids):
+            if entry["name"] not in identified:
+                warnings.append(f"День {number}. Для «{entry['name']}» не указан OSM ID из каталога.")
+        for body in _unknown_point_lines(section, places):
+            if _EMPTY_DAY_PHRASE not in body.casefold():
+                warnings.append(f"День {number}. Уточните OSM ID для «{body}».")
+
+    counts = Counter(_ids_in_text(itinerary))
+    repeated = []
     for osm_id, count in counts.items():
-        entry = by_id.get(osm_id)
-        name = str(entry["name"]) if entry else ""
-        label = f"{osm_id}, {name}".rstrip(", ")
-        if entry is None:
-            lines.append(f"{osm_id}: в списке исследователя этого ID нет.")
-            continue
+        if catalog is not None and osm_id not in known:
+            warnings.append(f"Точка {osm_id} отсутствует в каталоге OSM этой поездки.")
         if count > 1:
             repeated.append(osm_id)
-            lines.append(
-                f"{label}: в маршруте {count} раз. "
-                "Это одно место, не несколько достопримечательностей."
-            )
-        else:
-            if name:
-                once_names.append(name)
-            lines.append(
-                f"{label}: в маршруте 1 раз. ID есть в списке исследователя."
-            )
-    route_ids = set(counts)
-    for entry in _names_in_text(places, day_text):
-        osm_id = _catalog_key(entry)
-        if osm_id not in route_ids:
-            lines.append(
-                f"{entry['name']}: в списке исследователя есть {osm_id}. "
-                "В тексте маршрута этот ID не найден. "
-                "Утверждать, что у места нет ID, нельзя."
-            )
-    if sections is not None:
-        for number, section in sections.items():
-            if number < 1 or number > days:
-                continue
-            for body in _unknown_point_lines(_without_transfer_lines(section), places):
-                lines.append(f"«{body}»: OSM ID неизвестен.")
-    return RouteStructure(
-        "\n".join(lines),
-        days_resolved,
-        tuple(empty),
-        tuple(repeated),
-        tuple(once_names),
-        tuple(str(entry["name"]) for entry in places),
-    )
-
-
-def _line_mentions_name(line: str, name: str) -> bool:
-    folded_line = _fold_match_text(line)
-    folded_name = _fold_match_text(name)
-    return len(folded_name) >= 4 and folded_name in folded_line
-
-
-def strip_contradictory_route_claims(review: str, report: RouteStructure) -> str:
-    """Убирает замечания, которые противоречат уже посчитанным фактам."""
-    kept: list[str] = []
-    known = [name for name in report.catalog_names if name]
-    for line in review.splitlines():
-        if "Пустых дней нет." in report.text and _EMPTY_DAY_CLAIM.search(line):
-            continue
-        if _MISSING_ID_CLAIM.search(line) and any(
-            _line_mentions_name(line, name) for name in known
-        ):
-            continue
-        if _REPEAT_CLAIM.search(line) and not _NOT_REPEAT.search(line):
-            if not report.repeated_ids:
-                continue
-            named_once = [
-                name for name in report.once_names if _line_mentions_name(line, name)
-            ]
-            mentions_repeat = any(osm_id in line.casefold() for osm_id in report.repeated_ids)
-            if named_once and not mentions_repeat:
-                continue
-        kept.append(line)
-    return "\n".join(kept).strip()
-
-
-def _without_transfer_lines(text: str) -> str:
-    """Дорожные шаги переезда не являются точками дня."""
-    kept: list[str] = []
-    skipping = False
-    for line in text.splitlines():
-        if _DAY_HEADING_RE.match(line):
-            skipping = False
-            kept.append(line)
-            continue
-        if _TRANSFER_LINE.search(line):
-            skipping = True
-            continue
-        if skipping:
-            if not line.strip():
-                skipping = False
-            elif line.strip().startswith(("- ", "* ")):
-                continue
-            else:
-                skipping = False
-        if skipping:
-            continue
-        kept.append(line)
-    return "\n".join(kept)
+            warnings.append(f"Повтор точки {osm_id}. Упоминаний в маршруте — {count}.")
+    return RouteStructure(tuple(dict.fromkeys(warnings)), tuple(repeated), tuple(empty), resolved)
 
 
 def _section_has_catalog_id(section: str, catalog: list[dict[str, object]]) -> bool:
@@ -744,11 +640,11 @@ def _section_has_catalog_id(section: str, catalog: list[dict[str, object]]) -> b
 
 def _present_days(itinerary: str, catalog: list[dict[str, object]]) -> str:
     """Дни без фразы «точек не найдено», если в дне уже есть ID исследователя."""
-    body = _without_transfer_lines(itinerary)
+    body = itinerary
     matches = list(_DAY_HEADING_RE.finditer(body))
     if not matches:
         return _drop_false_empty_phrase(body, catalog).strip()
-    chunks: list[str] = []
+    chunks = [body[:matches[0].start()].strip()]
     for index, match in enumerate(matches):
         end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
         section = body[match.start() : end]
@@ -762,7 +658,7 @@ def _drop_false_empty_phrase(section: str, catalog: list[dict[str, object]]) -> 
     kept = [
         line
         for line in section.splitlines()
-        if _EMPTY_DAY_PHRASE not in line.casefold()
+        if line.strip(" -*._!").casefold() != _EMPTY_DAY_PHRASE
     ]
     return "\n".join(kept)
 

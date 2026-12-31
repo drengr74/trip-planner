@@ -56,3 +56,17 @@ class RouteTests(OfflineCase):
         view, raw = render(self.state, "День 1\n- Museum node/1\n" + time)
         self.assertIn(time, view.itinerary)
         self.assertEqual(raw.count(time), 2)
+
+    def test_missing_reviewer(self):
+        self.check_warning("День 1\n- Museum node/1\nДень 2\n- Gallery node/2", "неполная", review="")
+
+    def test_transfer_echo_once(self):
+        transfer = "Междугородний участок A → B.\nРасчётные шаги OSRM\n- 4 — Main"
+        self.state["intercity"] = transfer
+        view, raw = render(self.state, "День 1\n" + transfer + "\n- Museum node/1")
+        self.assertIn("Museum node/1", view.itinerary)
+        self.assertEqual(raw.count("4 — Main"), 1)
+
+    def test_inline_point(self):
+        view, _ = render(self.state, "День 1 — Museum node/1\nДень 2 — Gallery node/2")
+        self.assertFalse(view.remarks)
