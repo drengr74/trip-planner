@@ -53,9 +53,12 @@ _JIU_JITSU_HALL_TAGS: tuple[tuple[str, str], ...] = (
 )
 _JIU_JITSU_SPORTS = frozenset({"jiu-jitsu", "martial_arts"})
 _JIU_JITSU_NAME_RE = re.compile(
-    r"джиу[\s\-–—]*джитсу|jiu[\s\-–—]*jitsu|(?<![0-9a-zа-яё])bjj(?![0-9a-zа-яё])",
+    r"джиу[\s\-–—]*джитсу|jiu[\s\-–—]*jitsu|(?<![0-9a-zа-яё])(?:bjj|бжж)(?![0-9a-zа-яё])",
     re.IGNORECASE,
 )
+
+DIVING_TERMS = frozenset({"дайвинг", "scuba diving", "scuba-diving"})
+
 
 # Фраза для поручений, если по интересу нет объекта в ответе OSM.
 OSM_INTEREST_NOT_FOUND = "не найдено в OpenStreetMap"
@@ -134,6 +137,14 @@ def place_matches_jiu_jitsu(place: Place) -> bool:
     return _matches_jiu_jitsu(dict(place.tags))
 
 
+def place_explicit_jiu_jitsu(place: Place) -> bool:
+    """Явный BJJ: тег sport=jiu-jitsu или имя. sport=martial_arts сам по себе не считается."""
+    tags = dict(place.tags)
+    if "jiu-jitsu" in sport_tokens(tags):
+        return True
+    return _name_indicates_jiu_jitsu(tags) or bool(_JIU_JITSU_NAME_RE.search(place.name))
+
+
 def search_places(
     latitude: float,
     longitude: float,
@@ -160,12 +171,14 @@ def search_places(
         raise PlacesError("Радиус должен быть целым числом метров не меньше 1.")
 
     include_jiu_jitsu = bool(jiu_jitsu_interests(interests or ()))
+    include_diving = any(_fold_label(item) in DIVING_TERMS for item in interests or ())
     elements = _fetch_overpass(
         latitude,
         longitude,
         radius,
         resolved,
         include_jiu_jitsu=include_jiu_jitsu,
+        include_diving=include_diving,
     )
     places: list[Place] = []
     seen: set[tuple[str, int]] = set()
@@ -176,6 +189,7 @@ def search_places(
             longitude,
             radius,
             include_jiu_jitsu=include_jiu_jitsu,
+            include_diving=include_diving,
         )
         if place is None:
             continue
@@ -211,6 +225,7 @@ def _element_to_place(
     radius_m: int,
     *,
     include_jiu_jitsu: bool = False,
+    include_diving: bool = False,
 ) -> Place | None:
     osm_type = element.get("type")
     osm_id = element.get("id")
@@ -222,7 +237,7 @@ def _element_to_place(
         return None
 
     lat, lon = _element_coordinates(element)
-    if lat is None or lon is None:
+    if lat is None or lon is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
         return None
 
     distance = distance_meters(center_lat, center_lon, lat, lon)
@@ -235,7 +250,9 @@ def _element_to_place(
     name = str(tags.get("name") or tags.get("name:en") or "").strip()
     if not name:
         return None
-    category = _category_from_tags(tags, include_jiu_jitsu=include_jiu_jitsu)
+    category = _category_from_tags(
+        tags, include_jiu_jitsu=include_jiu_jitsu, include_diving=include_diving
+    )
     if category is None:
         return None
     tag_pairs = tuple(
@@ -278,12 +295,15 @@ def _category_from_tags(
     tags: dict[str, Any],
     *,
     include_jiu_jitsu: bool = False,
+    include_diving: bool = False,
 ) -> str | None:
     for key, value in ATTRACTION_TAGS:
         if tags.get(key) == value:
             return f"{key}={value}"
+    if include_diving and "scuba_diving" in sport_tokens(tags):
+        return "sport=scuba_diving"
     if include_jiu_jitsu and _matches_jiu_jitsu(tags):
-        sports = _sport_tokens(tags)
+        sports = sport_tokens(tags)
         if "jiu-jitsu" in sports:
             return "sport=jiu-jitsu"
         if "martial_arts" in sports:
@@ -302,7 +322,7 @@ def _fold_label(text: str) -> str:
     return " ".join(text.casefold().replace("ё", "е").split())
 
 
-def _sport_tokens(tags: dict[str, Any]) -> set[str]:
+def sport_tokens(tags: dict[str, Any]) -> set[str]:
     raw = tags.get("sport")
     if raw is None:
         return set()
@@ -323,7 +343,7 @@ def _name_indicates_jiu_jitsu(tags: dict[str, Any]) -> bool:
 
 def _matches_jiu_jitsu(tags: dict[str, Any]) -> bool:
     """sport-тег сам по себе достаточен. Зал без тега — только по названию."""
-    if _sport_tokens(tags) & _JIU_JITSU_SPORTS:
+    if sport_tokens(tags) & _JIU_JITSU_SPORTS:
         return True
     return _is_jiu_jitsu_hall(tags) and _name_indicates_jiu_jitsu(tags)
 
@@ -340,6 +360,7 @@ _CATEGORY_RU = {
     "historic=archaeological_site": "археологический объект",
     "natural=beach": "пляж",
     "leisure=nature_reserve": "заповедник",
+    "sport=scuba_diving": "дайвинг",
     "sport=jiu-jitsu": "джиу-джитсу",
     "sport=martial_arts": "единоборства",
     "amenity=dojo": "додзё",
@@ -351,6 +372,26 @@ _CATEGORY_RU = {
 def place_category_label(category: str) -> str:
     """Русское имя типа OSM. Неизвестный тег не подменяется выдуманным типом."""
     return _CATEGORY_RU.get(category, category)
+
+
+def format_road_name(name: str, name_en: str = "") -> str:
+    """Имя дороги для шага OSRM.
+
+    Латиница и кириллица остаются как пришли. Для иной письменности сначала
+    name:en, если он есть: «English (исходное)». Без name:en исходное имя
+    показывается в скобках, без псевдотранслитерации.
+    """
+    original = " ".join(name.split())
+    english = " ".join(name_en.split())
+    if english:
+        if original and original.casefold() != english.casefold():
+            return f"{english} ({original})"
+        return english
+    if original and _letter_script(original) != "other":
+        return original
+    if original:
+        return f"({original})"
+    return ""
 
 
 def place_display_name(place: Place) -> str:
@@ -424,6 +465,7 @@ def _build_query(
     radius_m: int,
     *,
     include_jiu_jitsu: bool = False,
+    include_diving: bool = False,
 ) -> str:
     # Компактный запрос: nwr + регулярки вместо 30 отдельных селекторов.
     # Публичный Overpass часто отдаёт 504 на тяжёлых around-запросах.
@@ -434,9 +476,11 @@ def _build_query(
         f'  nwr["natural"="beach"]{around};',
         f'  nwr["leisure"="nature_reserve"]{around};',
     ]
+    if include_diving:
+        parts.append(f'  nwr["sport"~"^(.*;)?scuba_diving(;.*)?$"]{around};')
     if include_jiu_jitsu:
         # Залы без sport-тега запрашиваем только по имени; отсев дублирует Python.
-        name_re = "jiu[- ]?jitsu|джиу[- ]?джитсу|bjj"
+        name_re = "jiu[- ]?jitsu|джиу[- ]?джитсу|bjj|бжж"
         parts.append(
             '  nwr["sport"~"^(.*;)?(jiu-jitsu|martial_arts)(;.*)?$"]'
             f"{around};"
@@ -529,8 +573,13 @@ def _post_overpass(
         },
         method="POST",
     )
-    with urlopen(request, timeout=timeout) as response:
-        return response.read().decode("utf-8")
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            return response.read().decode("utf-8")
+    except (urllib.error.URLError, TimeoutError):
+        raise
+    except (OSError, UnicodeError) as error:
+        _places_failure(OverpassFailure.NETWORK, error)
 
 
 def _parse_overpass_elements(payload: str) -> list[dict[str, Any]]:
@@ -538,6 +587,10 @@ def _parse_overpass_elements(payload: str) -> list[dict[str, Any]]:
         data_json = json.loads(payload)
     except json.JSONDecodeError as error:
         raise PlacesError("Overpass вернул не JSON.") from error
+    if isinstance(data_json, dict) and data_json.get("remark"):
+        # При прерванном поиске сервер может вернуть HTTP 200 и неполный elements.
+        kind = OverpassFailure.TIMEOUT if "timed out" in str(data_json["remark"]).lower() else OverpassFailure.OTHER
+        _places_failure(kind)
     elements = data_json.get("elements") if isinstance(data_json, dict) else None
     if not isinstance(elements, list):
         raise PlacesError("Неожиданный формат ответа Overpass.")
@@ -644,12 +697,14 @@ def _fetch_overpass(
     settings: OsmSettings,
     *,
     include_jiu_jitsu: bool = False,
+    include_diving: bool = False,
 ) -> list[dict[str, Any]]:
     query = _build_query(
         latitude,
         longitude,
         radius_m,
         include_jiu_jitsu=include_jiu_jitsu,
+        include_diving=include_diving,
     )
     return run_overpass(query, settings=settings)
 

@@ -1,0 +1,42 @@
+name: Trip planner regression tests
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [offline, project]
+    env:
+      PYTHONPATH: src
+      OTEL_SDK_DISABLED: "true"
+      CREWAI_DISABLE_TELEMETRY: "true"
+      DO_NOT_TRACK: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check Python syntax
+        run: python -m compileall -q src tests streamlit_app.py
+      - name: Install lightweight dependencies
+        if: matrix.mode == 'offline'
+        run: python -m pip install python-dotenv==1.2.3 certifi==2026.7.22
+      - name: Run isolated tests
+        if: matrix.mode == 'offline'
+        run: python tests/run_offline.py
+      - name: Install application dependencies
+        if: matrix.mode == 'project'
+        run: python -m pip install -r requirements.txt
+      - name: Run tests with application imports
+        if: matrix.mode == 'project'
+        run: python -m unittest discover -s tests -v

@@ -731,15 +731,10 @@ def _fetch_nominatim(query: str, settings: OsmSettings) -> list[dict[str, Any]]:
         raise GeocodeError(
             f"Nominatim ответил ошибкой HTTP {error.code}."
         ) from error
-    except urllib.error.URLError as error:
-        reason = error.reason
-        detail = f" ({reason})" if reason else ""
-        raise GeocodeError(
-            "Не удалось связаться с Nominatim. Проверьте сеть и NOMINATIM_URL."
-            f"{detail}"
-        ) from error
     except TimeoutError as error:
         raise GeocodeError("Превышено время ожидания ответа Nominatim.") from error
+    except (OSError, UnicodeError) as error:
+        raise GeocodeError("Не удалось получить ответ Nominatim. Проверьте подключение.") from error
 
     try:
         data = json.loads(payload)
