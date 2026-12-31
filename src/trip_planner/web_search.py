@@ -19,6 +19,7 @@ from .osm_http import urlopen
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 
 # Фразы для агента. Отсутствие места в ответе Overpass не означает, что его нет в OSM.
+OSM_SEARCH_FAILED = "Overpass недоступен. Соответствие интересам не проверено"
 OSM_INTEREST_UNCONFIRMED = "OSM не подтвердил интерес среди найденных мест"
 OSM_INTEREST_CONFIRMED = "подтверждено среди найденных мест"
 WEB_EMPTY = "В веб-поиске ничего не найдено"
@@ -132,7 +133,15 @@ def _source_from_item(item: object, checked_on: str) -> WebSource | None:
 def _site_from_url(url: str) -> str:
     if not url.lower().startswith(("http://", "https://")):
         return ""
-    host = urllib.parse.urlparse(url).hostname or ""
+    if any(c.isspace() or ord(c) < 32 for c in url):
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.username is not None or parsed.port == 0:
+            return ""
+        host = parsed.hostname or ""
+    except ValueError:
+        return ""
     if host.lower().startswith("www."):
         return host[4:]
     return host

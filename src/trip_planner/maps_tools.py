@@ -27,6 +27,7 @@ from .routes_osrm import (
     travel_time,
 )
 from .web_search import (
+    OSM_SEARCH_FAILED,
     OSM_INTEREST_CONFIRMED,
     OSM_INTEREST_UNCONFIRMED,
     WEB_BLOCK_TITLE,
@@ -42,9 +43,9 @@ from .web_search import (
 _WEB_FETCH_LIMIT = 10
 _WEB_SHOW_LIMIT = 3
 _KEEP_URL_LINE = re.compile(
-    r"(?im)^[ \t>*\-]*оставить url(?:\s+по интересу\s+«([^»]*)»)?\s*:\s*(.*)$"
+    r"(?im)^[ \t>*\-]*оставить url(?:[ \t]+по интересу[ \t]+«([^»\n]*)»)?[ \t]*:[ \t]*(.*)$"
 )
-_URL_RE = re.compile(r"https?://[^\s|<>\]\)\"'`]+")
+_URL_RE = re.compile(r"(?i)https?://[^\s|<>\]\)\"'`]+")
 
 # Чтобы не раздувать ответ агента на больших городах.
 _MAX_PLACES = 40
@@ -350,13 +351,14 @@ def _chosen_sources(
             if isinstance(source, dict) and isinstance(source.get("url"), str)
         ]
         key = _fold_match_text(str(record.get("interest") or ""))
-        allowed = named[key] if key in named else unnamed
+        allowed = named.get(key, unnamed if len(records) == 1 else [])
         allowed_set = set(allowed)
         picked: list[dict[str, str]] = []
         for source in sources:
             url = source["url"]
             if url in allowed_set:
                 picked.append(source)
+                allowed_set.remove(url)
             if len(picked) >= _WEB_SHOW_LIMIT:
                 break
         chosen[index] = picked
@@ -437,9 +439,13 @@ def apply_web_source_selection(text: str, state: dict[str, object]) -> str:
     if not isinstance(records, list) or not records:
         return text
     chosen = _chosen_sources(text, records)
-    state["web_selected_urls"] = tuple(
-        source["url"] for sources in chosen.values() for source in sources
-    )
+    state["web_selected_urls"] = {
+        _fold_match_text(str(record.get("interest") or "")): tuple(
+            source["url"] for source in chosen[index]
+        )
+        for index, record in enumerate(records)
+        if isinstance(record, dict)
+    }
     saved = state.get("interest_matches")
     body = _strip_interest_blocks(text) if isinstance(saved, str) and saved.strip() else text
     body = _strip_web_echo(body, records)
@@ -450,26 +456,34 @@ def apply_web_source_selection(text: str, state: dict[str, object]) -> str:
     return "\n\n".join(chunks)
 
 
-def strip_unselected_web_urls(text: str, state: dict[str, object]) -> str:
-    """В замечаниях не остаётся отброшенный или придуманный веб-адрес."""
-    records = state.get("web_candidates")
-    if not isinstance(records, list) or not records:
-        return text
-    selected = {
-        url
-        for url in state.get("web_selected_urls") or ()
-        if isinstance(url, str)
-    }
+def strip_unselected_web_urls(
+    text: str, state: dict[str, object], *, itinerary: bool = False
+) -> str:
+    """Веб-источники выводятся отдельно. Сохраняем текст и ID рядом со ссылкой."""
+    selections = state.get("web_selected_urls")
+    allowed: set[str] = set()
+    if not itinerary and isinstance(selections, dict):
+        for urls in selections.values():
+            allowed.update(urls)
+
+    def clean_link(match: re.Match[str]) -> str:
+        return match[0] if _clean_url(match["url"]) in allowed else match["label"]
+
     kept: list[str] = []
     for line in text.splitlines():
         if _KEEP_URL_LINE.match(line):
             continue
-        urls = _urls_in_line(line)
-        if urls and any(url not in selected for url in urls):
-            if re.search(r"\b(?:node|way|relation)/\d+\b", line, flags=re.IGNORECASE):
-                kept.append(line)
+        if not _URL_RE.search(line):
+            kept.append(line)
             continue
-        kept.append(line)
+        # Не оставлять ссылку как самостоятельный пункт дня.
+        if itinerary and not _OSM_ID_RE.search(line) and not _DAY_HEADING_RE.match(line):
+            if re.fullmatch(r"\s*[-*•]?\s*(?:\[[^\]]*\]\(https?://\S+\)|https?://\S+)\s*", line, re.I):
+                continue
+        line = re.sub(r"\[(?P<label>[^]]*)\]\((?P<url>https?://[^\s)]+)\)", clean_link, line, flags=re.I)
+        line = _URL_RE.sub(lambda m: m[0] if _clean_url(m[0]) in allowed else "", line)
+        if line.strip(" \t-*•<>"):
+            kept.append(line.rstrip())
     return "\n".join(kept).strip()
 
 
@@ -691,6 +705,9 @@ def build_researcher_tools(
         Блок соответствия интересов — единственный список подходящих мест.
         Смежный тип не делает объект подходящим. Веб-блок не является объектом OSM.
         """
+        cached = web_state.get("research_text")
+        if isinstance(cached, str):
+            return cached
         try:
             places = search_places(
                 center_latitude,
@@ -698,7 +715,15 @@ def build_researcher_tools(
                 interests=selected_interests,
             )
         except PlacesError as error:
-            return f"Ошибка Overpass: {error.message}"
+            # Не принимать сбой за успешный пустой поиск и не запускать платный резерв.
+            web_state["osm_error"] = f"{OSM_SEARCH_FAILED} ({error.kind.value})."
+            web_state["interest_matches"] = "\n".join([
+                INTEREST_MATCH_TITLE,
+                *(f"По интересу «{item}»: {OSM_SEARCH_FAILED}"
+                  for item in _unique_interests(selected_interests)),
+            ])
+            return f"{web_state['osm_error']}\n{web_state['interest_matches']}"
+        web_state.pop("osm_error", None)
         explicit = [
             place
             for place in places
@@ -777,7 +802,9 @@ def build_researcher_tools(
                 web_state,
             )
         )
-        return "\n".join(lines)
+        answer = "\n".join(lines)
+        web_state["research_text"] = answer
+        return answer
 
     return [search_attractions_near_destination]
 

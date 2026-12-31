@@ -100,3 +100,20 @@ class SearchTests(OfflineCase):
         payload = {"results": [{"url": "https://[bad"}, {"url": URL}]}
         with patch.object(web, "urlopen", return_value=io.BytesIO(json.dumps(payload).encode())):
             self.assertEqual([s.url for s in web.search_web("BJJ").sources], [URL])
+
+    def test_links_only_in_research(self):
+        self.search.return_value = outcome(URL)
+        state = research([], ("BJJ",))
+        answer = f"Оставить URL по интересу «BJJ»: {URL}"
+        view, raw = render(state, f"День 1\n- [Club]({URL})\n- {URL}", research=answer)
+        self.assertNotIn(URL, view.itinerary)
+        self.assertNotIn("Club", view.itinerary)
+        self.assertEqual(raw.count(URL), 1)
+
+    def test_overpass_recovery(self):
+        state = research(PlacesError("internal details"))
+        self.search.assert_not_called()
+        self.assertNotIn("internal details", repr(state))
+        research([place()], state=state)
+        self.assertNotIn("osm_error", state)
+        self.assertTrue(render(state, "")[0].interests[0].confirmed)

@@ -26,6 +26,7 @@ from .trip import (
 )
 from .web_search import (
     OSM_INTEREST_CONFIRMED,
+    OSM_SEARCH_FAILED,
     WEB_BLOCK_TITLE,
     WEB_EMPTY,
     WEB_NOT_ON_TOPIC,
@@ -209,20 +210,19 @@ def _web_for_interest(
         return (), WEB_UNAVAILABLE
     if status == "empty":
         return (), WEB_EMPTY
-    selected = {
-        url for url in state.get("web_selected_urls") or () if isinstance(url, str)
-    }
-    links = tuple(
-        WebLink(
+    selections = state.get("web_selected_urls")
+    selected = selections.get(key, ()) if isinstance(selections, dict) else ()
+    by_url: dict[str, WebLink] = {}
+    for source in record.get("sources", []):
+        if not isinstance(source, dict) or source.get("url") not in selected:
+            continue
+        url = source["url"]
+        by_url.setdefault(url, WebLink(
             title=str(source.get("title") or ""),
-            url=source["url"],
+            url=url,
             snippet=str(source.get("snippet") or ""),
-        )
-        for source in record.get("sources", [])
-        if isinstance(source, dict)
-        and isinstance(source.get("url"), str)
-        and source["url"] in selected
-    )[:3]
+        ))
+    links = tuple(by_url.values())[:3]
     if not links:
         return (), WEB_NOT_ON_TOPIC
     return links, ""
@@ -240,7 +240,7 @@ def _interests(
         confirmed = OSM_INTEREST_CONFIRMED in status
         web: tuple[WebLink, ...] = ()
         message = ""
-        if not confirmed:
+        if not confirmed and status != OSM_SEARCH_FAILED:
             web, message = _web_for_interest(interest, state)
         views.append(
             InterestView(
@@ -338,6 +338,8 @@ def build_plan_view(
     )
     report = build_route_structure(days, trip.days, catalog)
     warnings = list(report.warnings)
+    if state.get("osm_error"):
+        warnings.insert(0, str(state["osm_error"]))
     if not review.strip():
         warnings.append("Ответ проверяющего не получен. Проверка неполная.")
     warnings.extend(useful_remarks(review))

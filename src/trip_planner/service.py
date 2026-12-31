@@ -81,7 +81,7 @@ def _attach_saved_blocks(
 
     itinerary = outputs[1].raw if len(outputs) > 1 and outputs[1].raw else ""
     if len(outputs) > 1:
-        itinerary = strip_unselected_web_urls(itinerary or "", web_state)
+        itinerary = strip_unselected_web_urls(itinerary or "", web_state, itinerary=True)
         outputs[1].raw = itinerary
     catalog = web_state.get("place_catalog")
     catalog_list = catalog if isinstance(catalog, list) else None
