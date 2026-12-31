@@ -31,7 +31,7 @@ from trip_planner.geocode import (
     candidate_to_geocode_result,
     settlement_name,
 )
-from trip_planner.places_osm import Place, PlacesError, search_places
+from trip_planner.places_osm import Place, PlacesError, search_places, sport_tokens
 from trip_planner.plan_view import (
     BUDGET_TITLE,
     INTERCITY_TITLE,
@@ -41,7 +41,7 @@ from trip_planner.plan_view import (
     PlanView,
     place_details,
 )
-from trip_planner.service import PlanResult, PlanningError, plan_trip
+from trip_planner.service import PlanResult, PlanningError, plan_trip_with_view
 from trip_planner.web_search import WEB_BLOCK_TITLE
 from trip_planner.trip import (
     EXPENSE_CATEGORIES,
@@ -138,7 +138,7 @@ def _apply_city_choice(
             by_key[selected_key],
             label_query if isinstance(label_query, str) else None,
         )
-    except GeocodeError as error:
+    except (GeocodeError, ConfigError) as error:
         st.session_state.pop(slot.selected_key, None)
         st.error(error.message)
 
@@ -166,7 +166,7 @@ def _store_search_result(slot: _CitySlot, result: DestinationSearchResult) -> No
 def _run_city_search(slot: _CitySlot, query: str) -> None:
     try:
         result = search_destinations(query)
-    except GeocodeError as error:
+    except (GeocodeError, ConfigError) as error:
         _clear_city_selection(slot)
         st.error(error.message)
         return
@@ -180,7 +180,7 @@ def _run_region_settlement_search(
 ) -> None:
     try:
         result = search_settlements_for_admin_context(admin, query)
-    except GeocodeError as error:
+    except (GeocodeError, ConfigError) as error:
         st.error(error.message)
         return
     _store_search_result(slot, result)
@@ -196,7 +196,7 @@ def _run_named_settlement_search(
     st.session_state.pop(slot.selected_key, None)
     try:
         result = search_named_settlement_in_region(place_name, admin)
-    except GeocodeError as error:
+    except (GeocodeError, ConfigError) as error:
         st.error(error.message)
         return
     _store_search_result(slot, result)
@@ -277,16 +277,9 @@ def _form_interests(raw: str) -> tuple[str, ...]:
     return tuple(" ".join(part.split()) for part in raw.split(",") if part.strip())
 
 
-def _sport_tokens(place: Place) -> set[str]:
-    raw = dict(place.tags).get("sport")
-    if raw is None:
-        return set()
-    return {part.strip().casefold() for part in str(raw).split(";") if part.strip()}
-
-
 def _general_martial_arts(place: Place) -> bool:
     """sport=martial_arts без sport=jiu-jitsu: единоборства, не доказанный BJJ."""
-    sports = _sport_tokens(place)
+    sports = sport_tokens(dict(place.tags))
     return "martial_arts" in sports and "jiu-jitsu" not in sports
 
 
@@ -445,6 +438,7 @@ def _show_search_panel(slot: _CitySlot, result: DestinationSearchResult) -> None
             slot.list_label,
             options=options,
             format_func=_exact_format,
+            on_change=_clear_plan_result,
             key=f"{prefix}_city_select_{version}",
         )
         _apply_city_choice(slot, selected_key=selected_key, by_key=exact_by_key)
@@ -467,6 +461,7 @@ def _show_search_panel(slot: _CitySlot, result: DestinationSearchResult) -> None
             slot.similar_label,
             options=similar_options,
             format_func=_similar_format,
+            on_change=_clear_plan_result,
             key=f"{prefix}_similar_city_select_{version}",
         )
         # Похожий задаёт центр только при явном выборе и если точный не выбран.
@@ -646,84 +641,46 @@ def main() -> None:
                 _run_city_search(_DESTINATION_SLOT, query)
 
     if plan_clicked:
+        _clear_plan_result()
         route_destination = st.session_state.get("route_destination")
         search_query = st.session_state.get("destination_search_query")
         try:
             # Текст поля — только проверка, что запрос не меняли после поиска.
             form_destination = parse_city(destination, "город назначения")
             if route_destination is None:
-                _build_trip_from_form(
-                    origin=origin,
-                    destination=form_destination,
-                    days_raw=days_raw,
-                    amount_raw=amount_raw,
-                    currency=currency,
-                    budget_mode_label_value=budget_mode_label_value,
-                    selected_categories=selected_categories,
-                    interests_raw=interests_raw,
-                    preferred_transport=preferred_transport,
-                    backup_transport=backup_transport,
-                    housing_notes=housing_notes,
-                )
-                st.error(
-                    "Сначала нажмите «Найти варианты» и выберите город "
-                    "из списка."
-                )
-            elif (
-                not isinstance(search_query, str)
-                or form_destination.casefold() != search_query.casefold()
-            ):
-                _build_trip_from_form(
-                    origin=origin,
-                    destination=form_destination,
-                    days_raw=days_raw,
-                    amount_raw=amount_raw,
-                    currency=currency,
-                    budget_mode_label_value=budget_mode_label_value,
-                    selected_categories=selected_categories,
-                    interests_raw=interests_raw,
-                    preferred_transport=preferred_transport,
-                    backup_transport=backup_transport,
-                    housing_notes=housing_notes,
-                )
-                st.error(
+                raise ValidationError("Сначала нажмите «Найти варианты» и выберите город из списка.")
+            if not isinstance(search_query, str) or form_destination.casefold() != search_query.casefold():
+                raise ValidationError(
                     "Название города назначения изменилось после поиска. "
                     "Нажмите «Найти варианты» снова."
                 )
-            else:
-                # Назначение — выбранный пункт. Отправление с координатами —
-                # только явно выбранный населённый пункт, не свободный текст.
-                form_origin = parse_city(origin, "город отправления")
-                selected_origin = _origin_for_plan(form_origin)
-                origin_name = (
-                    settlement_name(selected_origin)
-                    if selected_origin is not None
-                    else form_origin
-                )
-                trip = _build_trip_from_form(
-                    origin=origin_name,
-                    destination=settlement_name(route_destination),
-                    days_raw=days_raw,
-                    amount_raw=amount_raw,
-                    currency=currency,
-                    budget_mode_label_value=budget_mode_label_value,
-                    selected_categories=selected_categories,
-                    interests_raw=interests_raw,
-                    preferred_transport=preferred_transport,
-                    backup_transport=backup_transport,
-                    housing_notes=housing_notes,
-                )
-                st.session_state["trip"] = trip
-                with st.spinner("Агенты составляют план…"):
-                    try:
-                        st.session_state["crew_result"] = plan_trip(
-                            trip, route_destination, selected_origin
-                        )
-                    except PlanningError as error:
-                        st.session_state.pop("crew_result", None)
-                        st.error(error.message)
-        except ValidationError as error:
-            _clear_plan_result()
+            # Назначение — выбранный пункт. Отправление с координатами —
+            # только явно выбранный населённый пункт, не свободный текст.
+            form_origin = parse_city(origin, "город отправления")
+            selected_origin = _origin_for_plan(form_origin)
+            origin_name = (
+                settlement_name(selected_origin)
+                if selected_origin is not None
+                else form_origin
+            )
+            trip = _build_trip_from_form(
+                origin=origin_name,
+                destination=settlement_name(route_destination),
+                days_raw=days_raw,
+                amount_raw=amount_raw,
+                currency=currency,
+                budget_mode_label_value=budget_mode_label_value,
+                selected_categories=selected_categories,
+                interests_raw=interests_raw,
+                preferred_transport=preferred_transport,
+                backup_transport=backup_transport,
+                housing_notes=housing_notes,
+            )
+            with st.spinner("Агенты составляют план…"):
+                result = plan_trip_with_view(trip, route_destination, selected_origin)
+            st.session_state["trip"] = trip
+            st.session_state["crew_result"] = result
+        except (ValidationError, PlanningError) as error:
             st.error(error.message)
 
     origin_result = st.session_state.get(_ORIGIN_SLOT.search_key)
@@ -743,11 +700,15 @@ def main() -> None:
         _show_selected_city(_DESTINATION_SLOT, route_destination)
 
     if check_clicked:
-        if isinstance(route_destination, GeocodeResult):
+        _clear_plan_result()
+        query = st.session_state.get(_DESTINATION_SLOT.query_key)
+        if isinstance(route_destination, GeocodeResult) and isinstance(query, str) and (
+            " ".join(destination.split()).casefold() == query.casefold()
+        ):
             with st.spinner("Ищем места в Overpass…"):
                 _check_places_without_ai(route_destination, interests_raw)
         else:
-            st.warning("Сначала выберите город из списка.")
+            st.warning("Повторите поиск и выберите город из списка.")
 
     if "trip" in st.session_state:
         _show_trip_summary(st.session_state["trip"])

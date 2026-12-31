@@ -338,13 +338,18 @@ def build_plan_view(
     )
     report = build_route_structure(days, trip.days, catalog)
     warnings = list(report.warnings)
+    interests = _interests(state, by_id)
+    if trip.interests and not interests:
+        missing = "Результаты поиска OSM не получены. Интересы не проверены."
+        interests = tuple(InterestView(item, missing, False, (), (), "") for item in trip.interests)
+        warnings.append(missing)
     if state.get("osm_error"):
         warnings.insert(0, str(state["osm_error"]))
     if not review.strip():
         warnings.append("Ответ проверяющего не получен. Проверка неполная.")
     warnings.extend(useful_remarks(review))
     return PlanView(
-        interests=_interests(state, by_id),
+        interests=interests,
         route_places=_route_places(days, by_id),
         all_places=all_places,
         itinerary=days,
@@ -378,6 +383,9 @@ def format_plan_text(view: PlanView) -> str:
             elif item.web_message:
                 research.append(item.web_message)
     research.append("Места для маршрута:")
+    if not view.route_places:
+        research.append("В маршруте нет мест с OSM ID из найденных.")
+        research.append("Найденные места вне маршрута:")
     for place in view.route_places or view.all_places:
         research.append(f"- {place.name} | {place_details(place)}")
         if place.coordinates:

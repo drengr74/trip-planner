@@ -117,3 +117,12 @@ class SearchTests(OfflineCase):
         research([place()], state=state)
         self.assertNotIn("osm_error", state)
         self.assertTrue(render(state, "")[0].interests[0].confirmed)
+
+    def test_bjj_name_boundary(self):
+        self.assertTrue(maps.osm_place_confirms_interest(place(1, "sport=martial_arts", "БЖЖ Клуб"), "BJJ"))
+        self.assertFalse(maps.osm_place_confirms_interest(place(1, "sport=martial_arts", "ABJJX"), "BJJ"))
+        self.assertFalse(maps.osm_place_confirms_interest(place(1, "tourism=zoo", "Beachfront"), "beach"))
+
+    def test_specific_bjj_request(self):
+        gym = place(1, "sport=jiu-jitsu", "Gym", (("sport", "jiu-jitsu"),))
+        self.assertFalse(maps.osm_place_confirms_interest(gym, "детский BJJ"))

@@ -9,7 +9,7 @@ from .tasks import create_tasks
 from .trip import TripRequest
 
 
-def create_crew(
+def create_crew_with_state(
     trip: TripRequest,
     destination: GeocodeResult,
     origin: GeocodeResult | None = None,
@@ -24,3 +24,13 @@ def create_crew(
         process=Process.sequential,
     )
     return crew, agents.web_state
+
+
+def create_crew(
+    trip: TripRequest,
+    destination: GeocodeResult,
+    origin: GeocodeResult | None = None,
+) -> Crew:
+    """Совместимость с клиентами, вызывающими create_crew(...).kickoff()."""
+    crew, _ = create_crew_with_state(trip, destination, origin)
+    return crew

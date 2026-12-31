@@ -58,8 +58,21 @@ class ClientTests(OfflineCase):
     def test_crew(self):
         crew = Mock()
         crew.kickoff.return_value = crew_output("День 1\n- Museum node/1\nДень 2\n- Extra way/999")
-        with patch.object(service, "create_crew", return_value=(crew, research([place()]))):
-            result = service.plan_trip(TRIP, DEST)
+        with patch.object(service, "create_crew_with_state", return_value=(crew, research([place()]))):
+            result = service.plan_trip_with_view(TRIP, DEST)
         crew.kickoff.assert_called_once_with()
         self.assertIn("way/999", " ".join(result.view.remarks))
         self.assertEqual(result.raw, result.crew.raw)
+
+    def test_diving_query(self):
+        row = dict(type="node", id=2, lat=8, lon=98, tags={"name": "Club", "sport": "scuba_diving"})
+        with patch.object(places_osm, "_wait_for_rate_limit"), patch.object(
+                places_osm, "urlopen", return_value=response({"elements": [row]})) as send:
+            found = places_osm.search_places(8, 98, settings=SETTINGS, interests=("Scuba Diving",))
+            self.assertIn(b"scuba_diving", send.call_args.args[0].data)
+        self.assertTrue(maps_tools.osm_place_confirms_interest(found[0], "дайвинг"))
+        self.assertNotIn("scuba_diving", places_osm._build_query(8, 98, 30000))
+
+    def test_partial_overpass(self):
+        with self.assertRaises(places_osm.PlacesError):
+            places_osm._parse_overpass_elements('{"remark":"Query timed out","elements":[]}')

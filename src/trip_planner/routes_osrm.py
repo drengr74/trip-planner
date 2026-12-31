@@ -153,15 +153,10 @@ def _fetch_route(
         raise RoutesError(
             f"OSRM недоступен или ответил ошибкой HTTP {error.code}."
         ) from error
-    except urllib.error.URLError as error:
-        reason = error.reason
-        detail = f" ({reason})" if reason else ""
-        raise RoutesError(
-            "Не удалось связаться с OSRM. Проверьте сеть и OSRM_URL."
-            f"{detail}"
-        ) from error
     except TimeoutError as error:
         raise RoutesError("Превышено время ожидания ответа OSRM.") from error
+    except (OSError, UnicodeError) as error:
+        raise RoutesError("Не удалось получить ответ OSRM. Проверьте подключение.") from error
 
     try:
         data = json.loads(body)
@@ -180,12 +175,7 @@ def _parse_route(payload: dict[str, Any]) -> RouteEstimate:
             "Время в пути не оценивалось."
         )
     if code != "Ok":
-        message = str(payload.get("message") or "").strip()
-        detail = f" ({message})" if message else ""
-        raise RoutesError(
-            f"OSRM не вернул маршрут (code={code or 'неизвестно'}){detail}. "
-            "Время в пути не оценивалось."
-        )
+        raise RoutesError("OSRM не вернул маршрут. Время в пути не оценивалось.")
 
     routes = payload.get("routes")
     if not isinstance(routes, list) or not routes:

@@ -10,7 +10,9 @@ from crewai.tools import BaseTool, tool
 
 from .geocode import GeocodeResult, settlement_name
 from .places_osm import (
+    DIVING_TERMS,
     Place,
+    sport_tokens,
     PlacesError,
     place_category_label,
     format_road_name,
@@ -82,7 +84,7 @@ def _place_names(place: Place) -> str:
 
 INTEREST_MATCH_TITLE = "Соответствие интересов и мест OSM"
 INTEREST_MATCH_RULE = (
-    "Правило сопоставления: целая формулировка интереса совпадает с подписью тега "
+    "Правило сопоставления: формулировка интереса или её известный вариант совпадает с подписью тега "
     "места или целиком входит в его название. Смежная или более широкая категория "
     "это не подтверждает. Для интереса джиу-джитсу или BJJ нужно явное подтверждение "
     "в данных места: тег sport=jiu-jitsu или такое имя. "
@@ -90,21 +92,32 @@ INTEREST_MATCH_RULE = (
 )
 
 
-def osm_place_confirms_interest(place: Place, interest: str) -> bool:
-    """Единственное правило: подпись тега, целая фраза в имени или явный тег BJJ.
+_ALIAS_GROUPS = (
+    frozenset({"музей", "музеи", "museum", "museums"}),
+    frozenset({"пляж", "пляжи", "beach", "beaches"}),
+    DIVING_TERMS,
+)
+_ALIASES = {alias: group for group in _ALIAS_GROUPS for alias in group}
 
-    Смежный тип места узкий интерес не подтверждает. sport=martial_arts не доказывает BJJ.
-    """
+
+def osm_place_confirms_interest(place: Place, interest: str) -> bool:
+    """Сверяем целую фразу. Более широкая категория не доказывает узкий интерес."""
     folded = _fold_match_text(interest)
     if not folded:
         return False
-    if folded == _fold_match_text(place_category_label(place.category)):
+    if jiu_jitsu_interests((interest,)):
+        if not place_explicit_jiu_jitsu(place):
+            return False
+        # Для уточнённого запроса, например «детский BJJ», одного тега мало.
+        if re.fullmatch(r"(?:бразильское |brazilian )?(?:бжж|bjj|джиу[ –—-]*джитсу|jiu[ –—-]*jitsu)", folded):
+            return True
+    if folded in DIVING_TERMS and "scuba_diving" in sport_tokens(dict(place.tags)):
         return True
-    if folded in _fold_match_text(_place_names(place)):
+    terms = _ALIASES.get(folded, (folded,))
+    if _fold_match_text(place_category_label(place.category)) in terms:
         return True
-    if jiu_jitsu_interests((interest,)) and place_explicit_jiu_jitsu(place):
-        return True
-    return False
+    names = _fold_match_text(_place_names(place))
+    return any(re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", names) for term in terms)
 
 
 def format_interest_matches(
@@ -623,9 +636,11 @@ def build_route_structure(
         warnings.append("Каталог OSM не получен. Проверить точки маршрута не удалось.")
     for number, section in (sections or {}).items():
         ids = set(_ids_in_text(section))
-        if not ids.intersection(known):
+        if not ids.intersection(known) and catalog is not None:
             empty.append(number)
             warnings.append(f"День {number} не содержит подтверждённых точек с OSM ID.")
+        if catalog is None:
+            continue
         # Разные объекты могут называться одинаково или иметь общую часть имени.
         without_ids = "\n".join(line for line in section.splitlines() if not _OSM_ID_RE.search(line))
         identified = {entry["name"] for entry in places if _catalog_key(entry) in ids}
@@ -724,20 +739,14 @@ def build_researcher_tools(
             ])
             return f"{web_state['osm_error']}\n{web_state['interest_matches']}"
         web_state.pop("osm_error", None)
-        explicit = [
-            place
-            for place in places
-            if any(
-                osm_place_confirms_interest(place, interest)
-                for interest in jiu_jitsu_interests(selected_interests)
-            )
-        ]
+        # Лимит относится только к общему списку в контексте модели.
+        # Остальные совпадения уже передаются в блоке интересов.
         shown = places[:_MAX_PLACES]
-        shown_ids = {(place.osm_type, place.osm_id) for place in shown}
-        for place in explicit:
-            if (place.osm_type, place.osm_id) not in shown_ids:
-                shown.append(place)
-                shown_ids.add((place.osm_type, place.osm_id))
+        unique = _unique_interests(selected_interests)
+        available = shown + [
+            place for place in places[_MAX_PLACES:]
+            if any(osm_place_confirms_interest(place, item) for item in unique)
+        ]
         if not shown:
             lines = [
                 "В радиусе поиска Overpass не нашёл достопримечательностей "
@@ -759,29 +768,11 @@ def build_researcher_tools(
             hidden = len(places) - len(shown)
             if hidden > 0:
                 lines.append(
-                    f"… и ещё {hidden} мест ближе к краю радиуса (не показаны)."
+                    f"… и ещё {hidden} мест за пределами общего списка. Совпадения указаны ниже."
                 )
         match_text = format_interest_matches(selected_interests, places)
         web_state["interest_matches"] = match_text
-        matched_keys = {
-            (place.osm_type, place.osm_id)
-            for place in places
-            if any(
-                osm_place_confirms_interest(place, interest)
-                for interest in _unique_interests(selected_interests)
-            )
-        }
-        catalog: list[dict[str, object]] = []
-        catalog_seen: set[tuple[str, int]] = set()
-        for place in [*shown, *places]:
-            key = (place.osm_type, place.osm_id)
-            if key in catalog_seen:
-                continue
-            if key not in shown_ids and key not in matched_keys:
-                continue
-            catalog_seen.add(key)
-            catalog.append(_catalog_entry(place))
-        web_state["place_catalog"] = catalog
+        web_state["place_catalog"] = [_catalog_entry(place) for place in available]
         web_state["shown_places"] = [
             {
                 "name": place_display_name(place),
@@ -790,7 +781,7 @@ def build_researcher_tools(
                 "distance_m": int(round(place.distance_m)),
                 "category": place_category_label(place.category),
             }
-            for place in shown
+            for place in available
         ]
         lines.append(match_text)
         lines.extend(

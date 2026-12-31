@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from crewai.crews.crew_output import CrewOutput
 
 from .config import ConfigError
-from .crew import create_crew
+from .crew import create_crew_with_state
 from .geocode import GeocodeError, GeocodeResult, assert_destination_is_route_center
 from .maps_tools import (
     _strip_interest_blocks,
@@ -41,6 +41,15 @@ def plan_trip(
     trip: TripRequest,
     destination: GeocodeResult,
     origin: GeocodeResult | None = None,
+) -> CrewOutput:
+    """Сохраняет тип ответа для консоли и клиентов исходной версии."""
+    return plan_trip_with_view(trip, destination, origin).crew
+
+
+def plan_trip_with_view(
+    trip: TripRequest,
+    destination: GeocodeResult,
+    origin: GeocodeResult | None = None,
 ) -> PlanResult:
     """Запускает команду для уже выбранного центра назначения.
 
@@ -55,10 +64,15 @@ def plan_trip(
     except GeocodeError as error:
         raise PlanningError(error.message) from error
     try:
-        crew, web_state = create_crew(trip, destination, origin)
+        crew, web_state = create_crew_with_state(trip, destination, origin)
         result = crew.kickoff()
     except ConfigError as error:
         raise PlanningError(error.message) from error
+    except Exception as error:
+        # Ответы сторонних SDK могут содержать заголовки и данные запроса.
+        raise PlanningError(
+            "Не удалось выполнить планирование. Проверьте подключение и настройки модели."
+        ) from error
     view = _attach_saved_blocks(result, web_state, trip)
     return PlanResult(crew=result, view=view)
 
